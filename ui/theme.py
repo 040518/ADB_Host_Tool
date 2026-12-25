@@ -13,7 +13,7 @@ from PySide6.QtSvg import QSvgRenderer
 
 APP_NAME = "MUXO+"
 APP_ID = "ADB_Host_Tool"
-APP_VERSION = "2.3.7"
+APP_VERSION = "2.4.0"
 WINDOWS_APP_ID = "ADBHostTool.Desktop.v2"
 
 # ---------------------------------------------------------------------------
@@ -118,6 +118,9 @@ DEFAULT_SETTINGS = {
     "last_page": 0,
     "restore_layout": True,
     "language": "zh",
+    "ai_enabled": False,
+    "ai_port": 48761,
+    "ai_token": "",
 }
 
 

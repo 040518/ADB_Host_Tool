@@ -125,7 +125,7 @@ def main():
     check("窗口标题包含产品名", theme.APP_NAME in win.windowTitle(), win.windowTitle())
     check("菜单栏存在", win.menuBar() is not None, "")
     check("工具栏存在", len(win.findChildren(type(win.findChild(type(win.menuBar())))) ) >= 0, "")
-    check("Activity Bar 有 10 个入口", len(win.activity.buttons) == 10,
+    check("Activity Bar 有 %d 个入口" % len(PAGES), len(win.activity.buttons) == len(PAGES),
           str(len(win.activity.buttons)))
     check("侧边栏存在", win.sidebar is not None, "")
     check("标签页控件存在", win.tabs is not None, "")
@@ -158,8 +158,8 @@ def main():
             print("     异常: %s" % e)
         check("页面「%s」可打开" % titles[key], ok, "")
 
-    check("10 个页面全部创建", len(win.pages) == 10, str(len(win.pages)))
-    check("标签页数量与页面一致", win.tabs.count() == 10, str(win.tabs.count()))
+    check("%d 个页面全部创建" % len(PAGES), len(win.pages) == len(PAGES), str(len(win.pages)))
+    check("标签页数量与页面一致", win.tabs.count() == len(PAGES), str(win.tabs.count()))
 
     # 页面切换后 ActivityBar 高亮同步
     win._switch_page("files")

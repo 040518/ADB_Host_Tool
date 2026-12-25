@@ -22,6 +22,7 @@ PAGES = [
     ("command",  "命令执行", "command"),
     ("data",     "数据收发", "data"),
     ("serial",   "串口助手", "wave"),
+    ("can",      "CAN 助手", "chip"),
     ("tcp",      "TCP 通道", "tcp"),
     ("files",    "文件管理", "files"),
     ("logcat",   "Logcat",  "log"),
@@ -164,6 +165,8 @@ class MainWindow(QMainWindow):
         self.pages = {}          # key -> widget
         self.page_index = {}     # key -> tab index
         self._current_page = "device"
+        from ui.ai_control import AiControl
+        self.ai_control = AiControl(ctx, self)
 
         self.setWindowTitle("%s  v%s" % (theme.APP_NAME, theme.APP_VERSION))
         self.setWindowIcon(theme.app_icon())
@@ -189,6 +192,7 @@ class MainWindow(QMainWindow):
         self._auto_timer = QTimer(self)
         self._auto_timer.timeout.connect(self._auto_refresh)
         self.apply_settings()
+        QTimer.singleShot(0, self.ai_control.start_saved)
 
     def place_on_screen(self, screen):
         """在首次显示前，将窗口边框和标题栏一起放入屏幕工作区。"""
@@ -231,6 +235,8 @@ class MainWindow(QMainWindow):
 
         m_help = mb.addMenu("帮助(&H)")
         m_help.addAction(QAction("关于", self, triggered=self._about))
+        m_ai = mb.addMenu("AI(&A)")
+        m_ai.addAction(QAction("AI 接口…", self, triggered=self.ai_control.show_dialog))
 
     # ---------------------------------------------------------------- 工具栏
     def _build_toolbar(self):
@@ -391,6 +397,7 @@ class MainWindow(QMainWindow):
         from ui.command_page import CommandPage
         from ui.data_page import DataPage
         from ui.serial_page import SerialPage
+        from ui.can_page import CanPage
         from ui.tcp_page import TcpPage
         from ui.file_page import FilePage
         from ui.logcat_page import LogcatPage
@@ -399,7 +406,8 @@ class MainWindow(QMainWindow):
 
         factories = {
             "device": DevicePage, "terminal": TerminalPage, "command": CommandPage,
-            "data": DataPage, "serial": SerialPage, "tcp": TcpPage, "files": FilePage,
+            "data": DataPage, "serial": SerialPage, "can": CanPage,
+            "tcp": TcpPage, "files": FilePage,
             "logcat": LogcatPage, "shot": ScreenshotPage, "settings": SettingsPage,
         }
         titles = {k: t for k, t, _ in PAGES}
@@ -429,11 +437,11 @@ class MainWindow(QMainWindow):
                 break
 
     def _apply_page_layout(self, key: str):
-        """串口页本身已有 VOFA+ 式参数侧栏，隐藏 ADB 设备树避免双侧栏挤压波形。"""
-        serial_mode = key == "serial"
-        self.sidebar.setVisible(not serial_mode)
-        self.log_panel.setVisible(not serial_mode)
-        if not serial_mode:
+        """串口页与 CAN 页本身已有独立参数侧栏，隐藏 ADB 设备树避免双侧栏挤压波形。"""
+        wide_mode = key in ("serial", "can")
+        self.sidebar.setVisible(not wide_mode)
+        self.log_panel.setVisible(not wide_mode)
+        if not wide_mode:
             width = max(800, self.splitter_main.width())
             self.splitter_main.setSizes([270, max(530, width - 270)])
             self.splitter_vert.setSizes([700, 190])
@@ -613,7 +621,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "关于",
             "%s  v%s\n\n"
-            "嵌入式设备调试工具，支持设备管理、交互终端、数据收发、串口波形、TCP 通道、\n"
+            "嵌入式设备调试工具，支持设备管理、交互终端、数据收发、串口波形、CAN 助手、TCP 通道、\n"
             "双栏文件管理、logcat、截图，支持 SSH 远程驱动 Ubuntu 上的 adb。\n\n"
             "Python %s / PySide6 %s"
             % (theme.APP_NAME, theme.APP_VERSION,
@@ -623,6 +631,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ 关闭
     def closeEvent(self, e):
         try:
+            self.ai_control.stop()
             self.ctx.stop_all_workers()
             for page in self.pages.values():
                 for m in ("shutdown",):

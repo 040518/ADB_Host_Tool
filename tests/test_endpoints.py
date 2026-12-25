@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core.file_transfer import FileEndpoint, transfer_paths
+from core.file_transfer import FileDeletion, FileEndpoint, transfer_paths
 from core import terminal_backend as tb
 from core import adb_backend as ab
 
@@ -43,21 +43,30 @@ class FakeRemote:
 
     def exec(self, command, timeout=60):
         self.commands.append(command)
+        return self._shell(command, self.root / "ssh")
+
+    def _shell(self, command, root):
+        mapped = lambda path: root / str(path).lstrip("/")
         words = shlex.split(command)
         if words[:1] == ["if"]:
-            return 0, "EXISTS\n" if self.mapped(words[3]).exists() else ""
+            return 0, "EXISTS\n" if mapped(words[3]).exists() else ""
         if words[:1] == ["mkdir"]:
-            self.mapped(words[-1]).mkdir(parents="-p" in words, exist_ok="-p" in words)
+            mapped(words[-1]).mkdir(parents="-p" in words, exist_ok="-p" in words)
         elif words[:2] == ["rm", "-rf"]:
-            path = self.mapped(words[2])
+            path = mapped(words[2])
             if path.is_dir():
                 shutil.rmtree(path)
             elif path.exists():
                 path.unlink()
         elif words[:2] == ["cp", "-a"]:
-            copy_path(self.mapped(words[2]), self.mapped(words[3]).parent)
+            copy_path(mapped(words[2]), mapped(words[3]).parent)
+        elif words[:2] == ["mv", "-nT"]:
+            if mapped(words[3]).exists():
+                return 0, ""
+            mapped(words[2]).rename(mapped(words[3]))
+            return 0, "MUXO_MOVED\n"
         elif words[:1] == ["mv"]:
-            self.mapped(words[1]).rename(self.mapped(words[2]))
+            mapped(words[1]).rename(mapped(words[2]))
         else:
             raise AssertionError("Unexpected remote operation: " + command)
         return 0, ""
@@ -75,13 +84,13 @@ class FakeRemote:
     def adb(self, args, timeout=60):
         self.adb_calls.append(args)
         assert args[:2] == ["-s", "ORIGINAL"], args
+        if args[2] == "shell":
+            return self._shell(args[3], self.root / "adb")
         op, source, dest = args[2:]
         if op == "push":
             copy_path(self.mapped(source), self.root / "adb" / dest.lstrip("/"))
         elif op == "pull":
             copy_path(self.root / "adb" / source.lstrip("/"), self.mapped(dest))
-        elif op == "shell":
-            raise AssertionError("Unexpected shell")
         return 0, "OK"
 
 
@@ -168,6 +177,92 @@ class TransferTests(unittest.TestCase):
             transfer_paths(self.windows, self.ssh, [str(self.local / self.name)], "/dst")
         self.assertEqual(target.read_bytes(), b"original")
 
+    def test_conflict_choices_across_all_six_routes(self):
+        roots = {"windows": self.local, "ssh": self.remote.mapped("/src"),
+                 "adb": self.root / "adb" / "src"}
+        endpoints = {"windows": self.windows, "ssh": self.ssh, "adb": self.adb}
+        for policy in ("backup", "rename"):
+            for source_kind, target_kind in (
+                    ("windows", "ssh"), ("ssh", "windows"), ("windows", "adb"),
+                    ("adb", "windows"), ("ssh", "adb"), ("adb", "ssh")):
+                with self.subTest(policy=policy, source=source_kind, target=target_kind):
+                    tag = policy + source_kind + target_kind
+                    src_dir = roots[source_kind] / tag
+                    dst_dir = roots[target_kind] / ("dst_" + tag)
+                    src_dir.mkdir()
+                    dst_dir.mkdir()
+                    self.populate(src_dir)
+                    (dst_dir / self.name).write_bytes(b"old")
+                    (dst_dir / "目录 with space").mkdir()
+                    (dst_dir / "目录 with space" / "old.txt").write_bytes(b"old directory")
+                    source = endpoints[source_kind]
+                    target = endpoints[target_kind]
+                    src_arg = str(src_dir) if source_kind == "windows" else "/src/" + tag
+                    dst_arg = str(dst_dir) if target_kind == "windows" else "/src/dst_" + tag
+                    paths = [source.join(src_arg, self.name), source.join(src_arg, "目录 with space")]
+                    transfer_paths(source, target, paths, dst_arg, policy)
+                    if policy == "backup":
+                        self.assertEqual((dst_dir / self.name).read_bytes(), self.payload)
+                        self.assertEqual((dst_dir / (self.name + ".bak")).read_bytes(), b"old")
+                        self.assertEqual((dst_dir / "目录 with space" / "nested.txt").read_bytes(), b"nested\x00\r\n")
+                        self.assertTrue((dst_dir / "目录 with space.bak" / "old.txt").exists())
+                    else:
+                        stem, suffix = os.path.splitext(self.name)
+                        self.assertEqual((dst_dir / (stem + " (1)" + suffix)).read_bytes(), self.payload)
+                        self.assertEqual((dst_dir / self.name).read_bytes(), b"old")
+                        self.assertTrue((dst_dir / "目录 with space (1)" / "nested.txt").exists())
+                        self.assertTrue((dst_dir / "目录 with space" / "old.txt").exists())
+                    self.assertFalse(list(dst_dir.glob(".muxo-transfer-*")))
+
+    def test_failed_conflict_copy_preserves_old_file(self):
+        self.populate(self.local)
+        target = self.remote.mapped("/dst") / self.name
+        target.write_bytes(b"original")
+        self.remote.fail_upload = True
+        with self.assertRaisesRegex(RuntimeError, "Injected"):
+            transfer_paths(self.windows, self.ssh, [str(self.local / self.name)], "/dst", "backup")
+        self.assertEqual(target.read_bytes(), b"original")
+        self.assertFalse(list(target.parent.glob(".muxo-transfer-*")))
+        self.assertFalse((target.parent / (self.name + ".bak")).exists())
+
+    def test_conflict_names_advance_without_replacing_previous_copies(self):
+        source = self.local / "sample.cpp"
+        source.write_bytes(self.payload)
+        dest = self.local / "dest"
+        dest.mkdir()
+        (dest / source.name).write_bytes(b"original")
+        for _ in range(2):
+            transfer_paths(self.windows, self.windows, [str(source)], str(dest), "rename")
+        self.assertEqual((dest / "sample (1).cpp").read_bytes(), self.payload)
+        self.assertEqual((dest / "sample (2).cpp").read_bytes(), self.payload)
+        transfer_paths(self.windows, self.windows, [str(source)], str(dest), "backup")
+        source.write_bytes(b"latest")
+        transfer_paths(self.windows, self.windows, [str(source)], str(dest), "backup")
+        self.assertEqual((dest / "sample.cpp.bak").read_bytes(), b"original")
+        self.assertEqual((dest / "sample.cpp (1).bak").read_bytes(), self.payload)
+        self.assertEqual((dest / "sample.cpp").read_bytes(), b"latest")
+
+    def test_failed_publish_restores_backup_and_keeps_older_backups(self):
+        src = self.local / "src.txt"
+        src.write_bytes(self.payload)
+        dest = self.local / "dest"
+        dest.mkdir()
+        (dest / "src.txt").write_bytes(b"original")
+        (dest / "src.txt.bak").write_bytes(b"older backup")
+        move = FileEndpoint.move_no_replace
+
+        def fail_publish(endpoint, source, target):
+            if ".muxo-transfer-" in source:
+                raise OSError("Injected publish failure")
+            return move(endpoint, source, target)
+
+        with patch.object(FileEndpoint, "move_no_replace", fail_publish):
+            with self.assertRaisesRegex(OSError, "publish"):
+                transfer_paths(self.windows, self.windows, [str(src)], str(dest), "backup")
+        self.assertEqual((dest / "src.txt").read_bytes(), b"original")
+        self.assertEqual((dest / "src.txt.bak").read_bytes(), b"older backup")
+        self.assertFalse(list(dest.glob(".muxo-transfer-*")))
+
     def test_staging_cleanup_after_failed_upload(self):
         self.populate(self.local)
         self.remote.fail_upload = True
@@ -195,6 +290,21 @@ class TransferTests(unittest.TestCase):
         self.ssh.rename("/src/old.txt", "/src/new.txt")
         self.assertFalse(source.exists())
         self.assertEqual(self.remote.mapped("/src/new.txt").read_bytes(), self.payload)
+
+    def test_undo_leaves_conflicting_file_and_can_be_retried(self):
+        original = self.local / self.name
+        original.write_bytes(self.payload)
+        batch = FileDeletion(self.windows, str(self.local), [self.name])
+        batch.move_to_trash()
+        original.write_bytes(b"new file")
+        with self.assertRaises(FileExistsError):
+            batch.undo()
+        self.assertEqual(original.read_bytes(), b"new file")
+        self.assertEqual((Path(batch.staging) / self.name).read_bytes(), self.payload)
+        original.unlink()
+        batch.undo()
+        self.assertEqual(original.read_bytes(), self.payload)
+        self.assertFalse(Path(batch.staging).exists())
 
     def test_local_adb_push_pull_keep_selected_serial(self):
         outer = self
@@ -226,6 +336,52 @@ class SshOnlyTests(unittest.TestCase):
     def setUpClass(cls):
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_file_list_delete_and_undo_shortcuts(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from ui.context import AppContext
+        from ui.file_page import FilePage
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if condition():
+                    return
+                time.sleep(.01)
+            self.fail("文件列表或操作未更新")
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "待恢复.txt"
+            path.write_bytes(b"original")
+            ctx = AppContext({})
+            page = FilePage(ctx)
+            pane = page.pane_local
+            try:
+                page.show()
+                page.activateWindow()
+                pane.goto(root)
+                wait_for(lambda: not ctx._workers and pane.model.rowCount() == 1)
+                pane.tree.setCurrentIndex(pane.model.index(0, 0))
+                pane.tree.setFocus()
+                self.app.processEvents()
+                QTest.keyClick(pane.tree, Qt.Key_Delete)
+                wait_for(lambda: not ctx._workers and not path.exists())
+
+                pane.ed_path.setFocus()
+                QTest.keyClicks(pane.ed_path, "a")
+                QTest.keyClick(pane.ed_path, Qt.Key_Z, Qt.ControlModifier)
+                self.assertEqual(pane.ed_path.text(), root)
+                self.assertFalse(path.exists())
+
+                pane.tree.setFocus()
+                QTest.keyClick(pane.tree, Qt.Key_Z, Qt.ControlModifier)
+                wait_for(lambda: not ctx._workers and path.exists())
+                self.assertEqual(path.read_bytes(), b"original")
+            finally:
+                ctx.stop_all_workers()
+                page.close()
 
     def test_target_resolution_and_identity(self):
         from ui.context import AppContext

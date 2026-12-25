@@ -923,13 +923,15 @@ class SerialPage(QWidget):
         self.wave.update()
 
     # ------------------------------------------------------------------ 发送
-    def _write(self, payload: bytes):
+    def _write(self, payload: bytes, silent=False):
         if not self.serial.isOpen():
-            QMessageBox.information(self, "串口", "请先打开串口。")
+            if not silent:
+                QMessageBox.information(self, "串口", "请先打开串口。")
             return False
         written = self.serial.write(payload)
         if written < 0:
-            QMessageBox.warning(self, "发送失败", self.serial.errorString())
+            if not silent:
+                QMessageBox.warning(self, "发送失败", self.serial.errorString())
             return False
         self.tx_bytes += len(payload)
         self._update_counter()

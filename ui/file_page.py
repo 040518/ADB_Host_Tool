@@ -10,14 +10,15 @@ import uuid
 
 from PySide6.QtCore import (QDir, QMimeData, QModelIndex, QPoint, QSize, Qt, QTimer,
                             QUrl, Signal)
-from PySide6.QtGui import QAction, QDrag, QFont, QIcon, QStandardItem, QStandardItemModel
+from PySide6.QtGui import (QAction, QDrag, QFont, QIcon, QKeySequence, QShortcut,
+                           QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
                                QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
                                QProgressBar, QPushButton, QSplitter, QToolButton, QTreeView,
                                QVBoxLayout, QWidget)
 
 from core import adb_backend as ab
-from core.file_transfer import endpoint_for, transfer_paths
+from core.file_transfer import FileDeletion, TransferConflict, endpoint_for, transfer_paths
 from ui import theme
 from ui.context import AppContext
 from ui.widgets import FlatSplitter
@@ -99,6 +100,10 @@ class FilePane(QWidget):
         self.tree.customContextMenuRequested.connect(self._menu)
         self.tree.doubleClicked.connect(self._open_index)
         self.tree.setIconSize(QSize(16, 16))
+        delete_key = QShortcut(QKeySequence(Qt.Key_Delete), self.tree)
+        delete_key.setContext(Qt.WidgetWithChildrenShortcut)
+        delete_key.setAutoRepeat(False)
+        delete_key.activated.connect(lambda: self.delete(confirm=False))
         hdr = self.tree.header()
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -125,7 +130,7 @@ class FilePane(QWidget):
         ops.addWidget(b_new)
         b_del = QPushButton("删除")
         b_del.setObjectName("Flat")
-        b_del.clicked.connect(self.delete)
+        b_del.clicked.connect(lambda: self.delete())
         ops.addWidget(b_del)
         b_ren = QPushButton("重命名")
         b_ren.setObjectName("Flat")
@@ -427,7 +432,11 @@ class FilePane(QWidget):
         m.addSeparator()
         m.addAction("新建文件夹", self.mkdir)
         m.addAction("重命名", self.rename)
-        m.addAction("删除", self.delete)
+        m.addAction("删除", lambda: self.delete())
+        page = self._page()
+        if page is not None:
+            undo = m.addAction("撤销删除", page.undo_delete)
+            undo.setEnabled(bool(page._deletions) and not page._deleting)
         m.addSeparator()
         m.addAction("刷新", self.refresh)
         if sel:
@@ -524,19 +533,17 @@ class FilePane(QWidget):
         self._operation(lambda: endpoint.rename(old_path, new_path))
         return
 
-    def delete(self):
+    def delete(self, *, confirm=True):
         sel = self.selected_items()
-        if not sel:
+        page = self._page()
+        if not sel or page is None:
             return
-        target = "Ubuntu" if self._remote_mode() else ("本机" if self.is_local else "设备")
-        if QMessageBox.question(self, "删除",
-                                "确认从%s删除以下 %d 项？\n\n%s"
-                                % (target, len(sel), "\n".join(n for n, _ in sel[:20]))) \
-                != QMessageBox.Yes:
+        batch = FileDeletion(self.endpoint(), self.cwd, [name for name, _ in sel])
+        if confirm and QMessageBox.question(
+                self, "删除", "将以下 %d 项移到暂存区？可按 Ctrl+Z 撤销。\n\n%s"
+                % (len(sel), "\n".join(batch.names[:20]))) != QMessageBox.Yes:
             return
-        endpoint, paths = self.endpoint(), [self.abs_path(n) for n, _ in sel]
-        self._operation(lambda: endpoint.delete(paths))
-        return
+        page.delete_batch(batch)
 
     def view_file(self):
         sel = self.selected_items()
@@ -600,12 +607,19 @@ class FilePage(QWidget):
         self.ctx = ctx
         self.drag_id = uuid.uuid4().hex
         self._transferring = False
+        self._deletions = []
+        self._deleting = False
+        undo_key = QShortcut(QKeySequence(QKeySequence.StandardKey.Undo), self)
+        undo_key.setContext(Qt.WidgetWithChildrenShortcut)
+        undo_key.setAutoRepeat(False)
+        undo_key.activated.connect(self.undo_delete)
         self._remote_identity = id(ctx.remote)
         self._device_identity = ctx.target_identity("adb")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(6)
-        hint = QLabel("左右两栏可分别选择 Windows、Ubuntu / SSH 或 ADB；选中文件后跨栏拖动即可复制。")
+        hint = QLabel("左右两栏可独立选择 Windows、SSH 或 ADB。跨栏拖动可复制，"
+                      "按 Delete 删除，Ctrl+Z 撤销本次会话的删除。")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         self.split = FlatSplitter(Qt.Horizontal)
@@ -646,6 +660,48 @@ class FilePage(QWidget):
 
     def other_pane(self, pane):
         return self.pane_remote if pane is self.pane_local else self.pane_local
+
+    def delete_batch(self, batch):
+        if self._deleting:
+            return
+        self._deleting = True
+
+        def done(_result, error):
+            self._deleting = False
+            if batch.pending:
+                self._deletions.append(batch)
+                self.ctx.log("删除暂存位置：%s" % batch.staging)
+            self._refresh_deleted_directory(batch)
+            if error:
+                QMessageBox.warning(self, "删除失败", str(error))
+
+        self.ctx.run_async(batch.move_to_trash, done, busy_text="删除文件…")
+
+    def undo_delete(self):
+        if self._deleting or not self._deletions:
+            return
+        batch = self._deletions[-1]
+        if not batch.matches(endpoint_for(self.ctx, batch.endpoint.kind)):
+            QMessageBox.warning(self, "无法撤销", "删除操作的连接已改变。暂存位置：%s" % batch.staging)
+            return
+        self._deleting = True
+
+        def done(_result, error):
+            self._deleting = False
+            if not batch.pending:
+                self._deletions.pop()
+            self._refresh_deleted_directory(batch)
+            if error:
+                QMessageBox.warning(self, "撤销删除失败", str(error))
+            else:
+                self.ctx.log("已恢复删除的文件：%s" % batch.directory, "ok")
+
+        self.ctx.run_async(batch.undo, done, busy_text="恢复文件…")
+
+    def _refresh_deleted_directory(self, batch):
+        for pane in (self.pane_local, self.pane_remote):
+            if batch.matches(pane.endpoint()) and pane.cwd == batch.directory:
+                pane.refresh()
 
     def on_remote_changed(self):
         changed = self._remote_identity != id(self.ctx.remote)
@@ -701,7 +757,7 @@ class FilePage(QWidget):
         self.progress.setValue(value)
         self.lbl_task.setText(text)
 
-    def copy_paths(self, source, destination, paths, destination_dir):
+    def copy_paths(self, source, destination, paths, destination_dir, conflict_policy="error"):
         if self._transferring:
             self.ctx.log("当前传输尚未完成，请稍后再试", "warn")
             return
@@ -720,12 +776,31 @@ class FilePage(QWidget):
         frozen_paths = list(paths)
 
         def work():
-            return transfer_paths(source, destination, frozen_paths, destination_dir)
+            return transfer_paths(source, destination, frozen_paths, destination_dir, conflict_policy)
 
         def done(names, err):
             self._transferring = False
             for button in (self.btn_left, self.btn_right, self.btn_import, self.btn_import_dir):
                 button.setEnabled(True)
+            if isinstance(err, TransferConflict):
+                self._set_progress(0, "等待选择")
+                dialog = QMessageBox(self)
+                dialog.setWindowTitle("目标已存在")
+                dialog.setIcon(QMessageBox.Question)
+                dialog.setText("以下目标已存在，请选择处理方式。\n\n" + "\n".join(err.targets[:8]))
+                dialog.setInformativeText(
+                    "备份后替换会将旧文件保存为 .bak；重命名新文件会自动添加序号。")
+                backup_button = dialog.addButton("备份旧文件后替换", QMessageBox.AcceptRole)
+                rename_button = dialog.addButton("重命名新文件", QMessageBox.AcceptRole)
+                dialog.addButton(QMessageBox.Cancel)
+                dialog.setDefaultButton(rename_button)
+                dialog.exec()
+                policy = {backup_button: "backup", rename_button: "rename"}.get(dialog.clickedButton())
+                if policy:
+                    self.copy_paths(source, destination, frozen_paths, destination_dir, policy)
+                else:
+                    self._set_progress(0, "已取消")
+                return
             self._set_progress(0 if err else 100, "传输失败" if err else "完成 %d 项" % len(names))
             if err:
                 self.ctx.log("文件传输失败：%s" % err, "error")
